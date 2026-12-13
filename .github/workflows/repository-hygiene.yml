@@ -1,0 +1,67 @@
+name: Repository hygiene
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+  push:
+    branches: [main]
+    paths: [.github/workflows/repository-hygiene.yml]
+
+# Read only the published branches and tags. Do not check out or run project code.
+permissions: {}
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.repository == 'ThinkWatchProject/.github'
+    steps:
+      - name: Check attribution and local development paths
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import tempfile
+
+          repositories = (
+              ".github", "homebrew-tap", "thinkwatch.github.io",
+              "ThinkWatch", "ThinkWatch-Core", "ThinkWatch-Lite",
+          )
+          owner = re.compile(rb"\bfylorn\s*<([^>]+)>", re.I)
+          address = b"249551762+fylorn@users.noreply.github.com"
+          local = re.compile(
+              rb"(?i)(?:/Users/|/home/|[a-z]:[\\/]Users[\\/])"
+              rb"[a-z0-9_.-]+[\\/](?:Dev|\.codex[\\/]worktrees)[\\/]"
+          )
+
+          def check(name):
+              with tempfile.TemporaryDirectory() as directory:
+                  def git(*args):
+                      return subprocess.check_output(["git", *args], cwd=directory)
+                  git("init", "-q", "--bare")
+                  git("fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                      "https://github.com/ThinkWatchProject/" + name + ".git",
+                      "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*")
+                  metadata = git("log", "--all", "--format=%an <%ae>%n%cn <%ce>%n%B")
+                  metadata += git("for-each-ref", "--format=%(taggername) <%(taggeremail:trim)> %(contents)", "refs/tags")
+                  if local.search(metadata) or any(a != address for a in owner.findall(metadata)):
+                      return False
+                  # Avoid printing matched content or personal data to public job logs.
+                  diff = ["git", "log", "--all", "--format=", "--root", "--no-renames",
+                          "--diff-merges=first-parent", "-p", "--unified=0", "--no-color"]
+                  with subprocess.Popen(diff, cwd=directory, stdout=subprocess.PIPE) as proc:
+                      found = False
+                      for line in proc.stdout:
+                          if line.startswith(b"+") and local.search(line):
+                              found = True
+                      if proc.wait():
+                          raise RuntimeError("History read failed")
+                  return not found
+
+          failed = [name for name in repositories if not check(name)]
+          if failed:
+              raise SystemExit("Review repository history privately: " + ", ".join(failed))
+          print("All six repositories passed.")
+          PY
